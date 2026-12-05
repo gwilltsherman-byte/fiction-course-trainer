@@ -1,0 +1,7 @@
+node_modules/
+__pycache__/
+*.pyc
+lit_blocks.json
+kit_blocks.json
+*.pdf
+.DS_Store
