@@ -1,11 +1,22 @@
 # Using Fiction Course Trainer
 
-[Open Fiction Course Trainer](https://claude.ai/artifact/MPAzbhrvjmRS6GkPgoRh1V)
-in a browser on your Mac or iPhone while signed in to Claude. The link opens the
-full app; you do not need to install the source or run commands to use it.
+[Open Fiction Course Trainer](https://gwilltsherman-byte.github.io/fiction-course-trainer/)
+in Safari on your iPhone or Mac. It needs no account, keeps your progress on your
+device and works offline once it has loaded.
 
 It holds both books: 20 weeks of the fiction course, 20 weeks of the vocabulary
 kit and the Map, turned into 2,747 recall cards and 192 writing tasks.
+
+## Install the app
+
+1. Open [Fiction Course Trainer](https://gwilltsherman-byte.github.io/fiction-course-trainer/) in Safari.
+2. **iPhone:** choose **Share > Add to Home Screen**, then **Add**.
+   If offered, leave **Open as Web App** enabled.
+3. **Mac with macOS Sonoma 14 or later:** choose **File > Add to Dock**, then **Add**.
+4. Open the new icon before you start studying. Safari and an installed app may
+   keep separate progress.
+
+After the first load, the app opens and works without an internet connection.
 
 ## First use
 
@@ -28,24 +39,23 @@ revealing.
 
 ## Saved progress and backups
 
-Through the Claude link, your progress and writing are saved privately to your
-Claude account. Open the same link on another device signed in to that account
-to carry on there. Reload the page when you switch devices: if it is open on two
-at once, the one that saves last wins. If you share the link, each person keeps
-their own progress, which nobody else can read.
+Your progress and writing stay saved on this device when you close and reopen
+the app. They do not sync between devices. In **Setup**, **Download a backup**
+saves them in one file; on iPhone it opens the share sheet, where **Save to
+Files** keeps it. To move to another device, choose that file under the backup
+buttons there, then **Replace my progress with it**. **Download my writing**
+saves your drafts as a Markdown file, and **Erase all progress and writing**
+starts over.
 
-In **Setup**, **Download a backup** saves your progress and writing in one file,
-and **Download my writing** saves your drafts as a Markdown file. To restore,
-choose a backup file below those buttons, then **Replace my progress with it**.
-**Erase all progress and writing** starts over.
+Private browsing and clearing website data can remove saved progress, so save a
+backup before doing either.
 
-## Claude's feedback and reading aloud
+## Feedback and reading aloud
 
-Three parts work only through the Claude link: **Ask Claude for feedback** and
-**Read it aloud** in the Studio, and **New examples from Claude** in Practice.
-They use your own Claude usage, and nothing is sent until you press one of their
-buttons. To hide the Claude buttons, turn off **Offer Claude's feedback and
-fresh examples** in **Setup**.
+In the Studio, **Copy a feedback request** copies the exercise, the week's notes
+and your draft as one message. Paste it into Claude for specific feedback.
+**Read it aloud** uses your device's own voices. Choose the voice and pace in
+**Setup**.
 
 ## How reviews are scheduled
 
@@ -69,12 +79,16 @@ python3 -m http.server 8765 --bind 127.0.0.1
 
 If you already downloaded this repository, skip the clone and enter that folder.
 Open `http://localhost:8765`. Keep Terminal open; Control-C stops the server.
-There is no dependency installation or build step.
+There is no dependency installation or build step. A local copy keeps its own
+saved progress, separate from the published app.
 
-A local copy saves progress in that browser only, apart from the Claude link.
-The three Claude parts are hidden there, and **Download a backup** copies the
-backup to the clipboard instead of saving a file. Paste it into a file ending in
-`.json` to keep it.
+## Host it on GitHub Pages
+
+In the repository's Settings, Pages, choose **Deploy from a branch**, select
+`main` and `/(root)`, then save. GitHub publishes the files as they are. On a
+free GitHub account, the repository must be public for Pages to publish it.
+
+Installed copies pick up a published change the next time they open online.
 
 ## Rebuild the course data
 
@@ -103,24 +117,26 @@ cards whose text stayed the same keep their review history.
 
 ## For contributors
 
-`app.js` holds the app, `index.html` its page and styles, and `data/` the
-course. With the local copy running on port 8765, run the browser checks. They
-need Node and Playwright.
+`app.js` holds the app, `index.html` its page and styles, `data/` the course and
+`sw.js` the offline copy. The fonts in `assets/fonts` are Newsreader and Public
+Sans, under the SIL Open Font License. The icons are drawn from `tools/icon.svg`
+and `favicon.svg` by `node tools/render_icons.js`.
+
+With the local copy running on port 8765, run the browser checks. They need Node
+and Playwright.
 
 ```sh
 node tests/smoke.js
-node tests/platform.js
+node tests/standalone.js
 node tests/card-types.js
 ```
 
-`tests/platform.js` stands in for Claude, so it also checks saving to an
-account, feedback, reading aloud and downloads. Screenshots go to your temporary
-folder; set `OUT` to choose another, or `URL` to test another address.
+`tests/smoke.js` opens every view at laptop and phone sizes.
+`tests/standalone.js` checks saving, backups, restoring, reading aloud, the
+feedback request, offline use and that nothing loads from another site.
+Screenshots go to your temporary folder; set `OUT` to choose another, or `URL` to
+test another address.
 
-In Claude, each person's data is stored under `data/users/<id>/`: `profile`
+Progress is stored in the browser under keys that start with `fct.`: `profile`
 (settings, opened weeks and pretests), `log` (answers by day), `c-<week>` (card
 states), `w-<task>` and `w-index` (drafts), `models` and `map`.
-
-The Claude link serves its own copy of these files, so pushing to `main` does
-not change it. To publish a change, ask Claude to republish the artifact from
-this repository.

@@ -1,1 +1,1 @@
-[Open Fiction Course Trainer](https://claude.ai/artifact/MPAzbhrvjmRS6GkPgoRh1V)
+[Open Fiction Course Trainer](https://gwilltsherman-byte.github.io/fiction-course-trainer/)

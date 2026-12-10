@@ -1,5 +1,5 @@
-// End-to-end smoke test in local-storage mode (no Claude platform). Serve the repo root first:
-//   python3 -m http.server 8765    then    node tests/smoke.js
+// End-to-end smoke test of every view at laptop and phone sizes. Serve the repository folder first:
+//   python3 -m http.server 8765 --bind 127.0.0.1    then    node tests/smoke.js
 const { chromium } = require('playwright');
 const path = require('path');
 const ROOT = path.resolve(__dirname, '..');
@@ -62,7 +62,8 @@ async function answerCard(page, i) {
   const page = await ctx.newPage();
   page.on('console', m => { if (m.type() === 'error' || m.type() === 'warning') errors.push(`[console.${m.type()}] ${m.text()}`); });
   page.on('pageerror', e => errors.push(`[pageerror] ${e.message}\n${e.stack}`));
-  page.on('requestfailed', r => { if (!/fonts\.g/.test(r.url())) errors.push(`[requestfailed] ${r.url()} ${r.failure() && r.failure().errorText}`); });
+  page.on('requestfailed', r => errors.push(`[requestfailed] ${r.url()} ${r.failure() && r.failure().errorText}`));
+  page.on('request', r => { const u = new globalThis.URL(r.url()); if (/^https?:$/.test(u.protocol) && u.origin !== new globalThis.URL(URL).origin) errors.push(`[other site] ${r.url()}`); });
 
   await page.goto(URL);
   await page.waitForSelector('#view h1', { timeout: 15000 });
@@ -156,7 +157,7 @@ async function answerCard(page, i) {
     const ov = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
     if (ov > 1) errors.push(`overflow ${ov}px on #${r} at 1280`);
   }
-  // setup: change a setting and download backup (falls back to clipboard)
+  // setup: change a setting
   await page.goto(URL + '#setup'); await sleep(200);
   await page.selectOption('#s-ret', '0.85');
 
@@ -177,7 +178,7 @@ async function answerCard(page, i) {
   for (const r of ['today', 'review', 'lit-1', 'kit-1', 'lit-9', 'studio', 'practice', 'map', 'progress', 'setup', 'course']) {
     await mp.goto(URL + '#' + r); await mp.reload(); await mp.waitForSelector('#view h1, #view .icard, #view .qbar', { timeout: 10000 }).catch(() => {}); await sleep(300);
     await mp.screenshot({ path: `${OUT}/m-${r}.png` });
-    const ov = await mp.evaluate(() => { const bad = []; const W = innerWidth; for (const el of document.querySelectorAll('body *')) { const r = el.getBoundingClientRect(); if (r.width && r.right > W + 1 && !el.closest('.tbl') && !el.closest('.toc') && getComputedStyle(el).position !== 'fixed') bad.push(el.tagName + '.' + el.className + ' ' + Math.round(r.right)); } return { sw: document.documentElement.scrollWidth - W, bad: bad.slice(0, 5) }; });
+    const ov = await mp.evaluate(() => { const bad = []; const W = innerWidth; const clipped = el => { for (let p = el.parentElement; p; p = p.parentElement) { if (/hidden|clip/.test(getComputedStyle(p).overflowX) && p.getBoundingClientRect().right <= W + 1) return true; } return false; }; for (const el of document.querySelectorAll('body *')) { const r = el.getBoundingClientRect(); if (r.width && r.right > W + 1 && !el.closest('.tbl') && !el.closest('.toc') && getComputedStyle(el).position !== 'fixed' && !clipped(el)) bad.push(el.tagName + '.' + el.className + ' ' + Math.round(r.right)); } return { sw: document.documentElement.scrollWidth - W, bad: bad.slice(0, 5) }; });
     if (ov.sw > 1 || ov.bad.length) errors.push(`mobile overflow #${r}: ${JSON.stringify(ov)}`);
   }
   // mobile: more sheet

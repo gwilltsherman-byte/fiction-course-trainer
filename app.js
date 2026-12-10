@@ -12,8 +12,6 @@ function shuffle(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { co
 const pick = a => a[Math.floor(Math.random() * a.length)];
 const countWords = s => (String(s || '').match(/[A-Za-z0-9À-ɏ]+(?:['’-][A-Za-zÀ-ɏ]+)*/g) || []).length;
 const plural = (n, w, ws) => n + ' ' + (n === 1 ? w : (ws || w + 's'));
-function timeout(p, ms) { return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej({ code: 'timeout' }), ms))]); }
-const use = name => { try { return (window.claude && typeof window.claude.use === 'function') ? Promise.resolve(window.claude.use(name)).catch(() => null) : Promise.resolve(null); } catch (e) { return Promise.resolve(null); } };
 function setSave(t) { const el = $('#saveState'); if (el) el.textContent = t; }
 
 /* ------------------------------------------------------------------ data */
@@ -53,70 +51,37 @@ const trackName = t => t === 'lit' ? 'Fiction course' : 'Vocabulary kit';
 
 /* ------------------------------------------------------------------ storage */
 const Store = {
-  mode: 'local', db: null, uid: null, docs: {}, timers: {}, busy: {}, again: {}, note: '',
-  async init() {
-    const [db, user] = await Promise.all([use('db'), use('user')]);
-    if (db && user) {
-      let uid = null;
-      try { uid = await user.id(); } catch (e) { uid = null; }
-      if (uid) {
-        try {
-          const snap = await timeout(db.collection('data/users/' + uid).limit(1000).get(), 10000);
-          for (const d of snap.docs) { const v = d.data(); if (v) this.docs[d.id] = JSON.parse(JSON.stringify(v)); }
-          this.db = db; this.uid = uid; this.mode = 'db';
-          return;
-        } catch (e) { this.note = 'Your saved progress could not be reached just now, so this visit saves in this browser only.'; }
-      }
-    }
-    this.loadLocal();
-  },
-  loadLocal() {
+  docs: {}, timers: {}, note: '',
+  init() {
     try {
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
         if (k && k.startsWith('fct.')) { try { this.docs[k.slice(4)] = JSON.parse(localStorage.getItem(k)); } catch (e) { /* skip */ } }
       }
     } catch (e) { this.note = 'This browser blocks saving, so progress lasts only while the page is open.'; }
+    return Promise.resolve();
   },
   doc(n) { return this.docs[n] || (this.docs[n] = {}); },
   touch(n, delay = 1500) { setSave('Saving…'); clearTimeout(this.timers[n]); this.timers[n] = setTimeout(() => this.flush(n), delay); },
-  async flush(n) {
+  flush(n) {
     clearTimeout(this.timers[n]); delete this.timers[n];
-    if (this.busy[n]) { this.again[n] = true; return; }
-    this.busy[n] = true;
-    const data = JSON.parse(JSON.stringify(this.docs[n] || {}));
-    if (JSON.stringify(data).length > 250000) { this.busy[n] = false; setSave('Not saved: this document is too long, split it in two'); return; }
-    try {
-      if (this.mode === 'db') {
-        const ref = this.db.collection('data/users/' + this.uid).doc(n);
-        try { await ref.set(data); }
-        catch (e) {
-          if (e && e.code === 'unavailable') { await new Promise(r => setTimeout(r, 800 + Math.random() * 1600)); await ref.set(data); }
-          else throw e;
-        }
-        setSave('Saved to your account');
-      } else {
-        localStorage.setItem('fct.' + n, JSON.stringify(data));
-        setSave('Saved in this browser');
-      }
-    } catch (e) {
-      if (this.mode === 'db') {
-        this.mode = 'local';
-        this.note = (e && e.code === 'quota_exceeded') ? 'Your account storage for this page is full, so saving moved to this browser.' : 'Saving to your account failed, so this visit saves in this browser.';
-        try { for (const k of Object.keys(this.docs)) localStorage.setItem('fct.' + k, JSON.stringify(this.docs[k])); setSave('Saved in this browser'); } catch (e2) { setSave('Not saved'); }
-      } else setSave('Not saved: this browser blocks storage');
-    } finally {
-      this.busy[n] = false;
-      if (this.again[n]) { this.again[n] = false; this.flush(n); }
-    }
+    try { localStorage.setItem('fct.' + n, JSON.stringify(this.docs[n] || {})); setSave('Saved on this device'); this.keep(); }
+    catch (e) { setSave(e && (e.name === 'QuotaExceededError' || e.code === 22) ? 'Not saved: this browser’s storage is full' : 'Not saved: this browser blocks storage'); }
   },
-  flushAll() { for (const n of Object.keys(this.timers)) this.flush(n); }
+  flushAll() { for (const n of Object.keys(this.timers)) this.flush(n); },
+  // After the first save, ask once for storage the browser will not clear by itself.
+  keep() {
+    try {
+      if (!navigator.storage || !navigator.storage.persist || localStorage.getItem('fct-persist')) return;
+      localStorage.setItem('fct-persist', '1'); navigator.storage.persist().catch(() => {});
+    } catch (e) { /* ignore */ }
+  }
 };
 window.addEventListener('pagehide', () => Store.flushAll());
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') Store.flushAll(); });
 
 /* ------------------------------------------------------------------ settings & days */
-const DEF = { retention: 0.9, newPerDay: 25, maxReviews: 250, tracks: 'both', dayStart: 4, typing: true, voice: 'buttery', rate: 1, ai: true };
+const DEF = { retention: 0.9, newPerDay: 25, maxReviews: 250, tracks: 'both', dayStart: 4, typing: true, voice: '', rate: 1 };
 const P = () => Store.doc('profile');
 let SET = Object.assign({}, DEF);
 function loadSettings() { SET = Object.assign({}, DEF, P().settings || {}); }
@@ -259,32 +224,51 @@ function listKeys(item) {
   return parts.length && parts.every(p => p.split(' ').length <= 3) ? parts : null;
 }
 
-/* ------------------------------------------------------------------ capabilities lit later */
-let AI = null, TTS = null, DL = null;
-function aiOn() { return !!AI && SET.ai; }
-function aiError(e) {
-  const c = e && e.code;
-  if (c === 'not_granted' || c === 'sampling_disabled' || c === 'not_declared' || c === 'capability_disabled' || c === 'capability_removed') { AI = null; return 'Claude is not available on this page, so the feedback buttons are hidden.'; }
-  if (c === 'rate_limited') return 'Claude is busy for you right now. Try again in a minute.';
-  if (c === 'session_expired') return 'Please sign in to Claude again, then retry.';
-  if (c === 'refused') return 'Claude declined that one. Change the text and try again.';
-  if (c === 'cancelled') return '';
-  if (c === 'invalid_json') return 'The answer came back in the wrong shape. Try again.';
-  return 'Something went wrong reaching Claude. Try again.';
+/* ------------------------------------------------------------------ reading aloud, copying, files */
+const SPEECH = 'speechSynthesis' in window && typeof window.SpeechSynthesisUtterance === 'function';
+let speechRun = 0;
+function englishVoices() { if (!SPEECH) return []; try { return speechSynthesis.getVoices().filter(v => /^en([-_]|$)/i.test(v.lang)); } catch (e) { return []; } }
+function stopSpeaking() { speechRun++; if (SPEECH) { try { speechSynthesis.cancel(); } catch (e) { /* ignore */ } } }
+// Speak in short groups of sentences: some browsers stop a long utterance partway.
+function speak(text, onEnd) {
+  stopSpeaking(); const run = speechRun; const done = () => { if (run === speechRun) onEnd(); };
+  const chunks = [];
+  for (const para of String(text).split(/\n+/)) {
+    let cur = '';
+    for (const s of splitSents(para)) { if (cur && (cur + ' ' + s).length > 220) { chunks.push(cur); cur = s; } else cur = cur ? cur + ' ' + s : s; }
+    if (cur) chunks.push(cur);
+  }
+  if (!chunks.length) { done(); return; }
+  const voice = englishVoices().find(v => v.name === SET.voice) || null;
+  chunks.forEach((t, i) => {
+    const u = new SpeechSynthesisUtterance(t);
+    if (voice) { u.voice = voice; u.lang = voice.lang; }
+    u.rate = SET.rate;
+    if (i === chunks.length - 1) { u.onend = done; u.onerror = done; }
+    speechSynthesis.speak(u);
+  });
 }
-async function askClaude(prompt, out, btn, opts = {}) {
-  if (!AI) return null;
-  const ctl = new AbortController();
-  out.hidden = false; out.textContent = 'Thinking…';
-  if (btn) btn.disabled = true;
+async function copyText(text) { try { await navigator.clipboard.writeText(text); return true; } catch (e) { return false; } }
+async function copyRequest(text, btn, out) {
+  out.hidden = false;
+  if (await copyText(text)) { btn.textContent = 'Copied'; out.textContent = 'Copied. Paste it into Claude for feedback.'; }
+  else { btn.textContent = 'Copy the text below'; out.textContent = text; }
+}
+const onIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+// iPhone and iPad save through the share sheet, where Save to Files lives; other browsers download.
+async function saveFile(filename, data, btn) {
   try {
-    const r = await AI(prompt, Object.assign({ signal: ctl.signal, onText: ({ text }) => { out.textContent = text; }, cache: false }, opts));
-    if (r.truncated) out.textContent += '\n\n(Cut short.)';
-    return r.text;
-  } catch (e) { out.textContent = (e && e.text ? e.text + '\n\n' : '') + aiError(e); return null; }
-  finally { if (btn) btn.disabled = false; }
+    const file = new File([data], filename, { type: filename.endsWith('.json') ? 'application/json' : 'text/plain' });
+    if (onIOS() && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: filename }); btn.textContent = 'Saved'; return; }
+      catch (e) { if (e && e.name === 'AbortError') return; }
+    }
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a'); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    btn.textContent = 'Downloaded';
+  } catch (e) { btn.textContent = (await copyText(data)) ? 'Copied to clipboard instead' : 'Could not save here'; }
 }
-async function askJSON(prompt, opts = {}) { if (!AI) throw { code: 'not_granted' }; return AI.json(prompt, Object.assign({ cache: false }, opts)); }
 
 /* ------------------------------------------------------------------ card UI */
 const TYPE_LABEL = { type: 'Recall', cloze: 'In the books', pick: 'Tell them apart', order: 'Put in order', self: 'Explain', list: 'Free recall', rewrite: 'Rewrite' };
@@ -401,14 +385,7 @@ function cardUI(host, card, mode, done) {
     cb.innerHTML = `${ctxLine}${rw ? '<p class="ctx">The sentence</p>' : ''}<p class="q${long ? ' long' : ''}">${md(card.q)}</p>${ask(card.ask || 'Recall it, then check.')}${rw && card.hint ? `<p class="hint">${md(card.hint)}</p>` : ''}${rw && card.principle ? `<details class="small" style="line-height:1.5;margin:4px 0"><summary>The principle</summary><p class="more" style="line-height:1.6">${md(card.principle)}</p></details>` : ''}<div class="inp"><textarea id="ans" rows="${rw ? 3 : 2}" placeholder="${rw ? 'Your version' : 'Say it, or type it first (optional)'}"></textarea><div class="row" style="margin-top:8px"><button type="button" class="btn primary" id="show">${rw ? 'Compare with the course' : 'Show answer'}</button></div></div>`;
     $('#show', cb).onclick = () => {
       const typed = $('#ans', cb).value.trim(); sug = 3;
-      reveal(`${typed ? `<p class="ctx">Yours: ${esc(typed)}</p>` : ''}${rw ? '<p class="ctx">The course\'s version</p>' : ''}<p class="ans">${md(card.a)}</p>${aiOn() && typed ? `<p><button type="button" class="btn small" id="aib">Ask Claude to check mine</button></p><div class="aiout" id="aio" hidden></div>` : ''}`);
-      const aib = $('#aib', cb);
-      if (aib) aib.onclick = () => {
-        const prompt = rw
-          ? `You coach a student in a literary fiction course. The principle: ${plain(card.principle || card.ask)}\nOriginal sentence: ${plain(card.q)}\nThe course's rewrite: ${plain(card.a)}\nThe student's rewrite: ${typed}\n\nIn at most three short sentences of plain text: does the student's version apply the principle, how does it compare with the course's, and one sharper alternative if there is one.`
-          : `A student is reviewing a flashcard from a literary fiction course.\nQuestion: ${plain(card.q)} ${plain(card.ask || '')}\nThe course's answer: ${plain(card.a)}\nThe student's answer: ${typed}\n\nIn at most two short sentences of plain text, say whether the student's answer captures the course's answer, and name anything essential that is missing.`;
-        askClaude(prompt, $('#aio', cb), aib, { modelTier: 'quick' });
-      };
+      reveal(`${typed ? `<p class="ctx">Yours: ${esc(typed)}</p>` : ''}${rw ? '<p class="ctx">The course\'s version</p>' : ''}<p class="ans">${md(card.a)}</p>`);
     };
   }
   CUR = {
@@ -431,7 +408,7 @@ let ROUTE = '';
 function setNav(name) { $$('nav.main a, .tabbar a').forEach(a => a.setAttribute('aria-current', a.getAttribute('href') === '#' + name ? 'page' : 'false')); }
 function route() {
   CUR = null; closeSheet();
-  if (TTS && TTS.active && TTS.active()) TTS.stop().catch(() => {});
+  stopSpeaking();
   const h = (location.hash || '').slice(1) || 'today';
   ROUTE = h;
   if (/^(lit|kit)-(\d+|map)$/.test(h) && D.weeks[h]) { setNav(h === 'lit-map' ? 'map' : 'course'); return vWeek(h); }
@@ -737,18 +714,16 @@ function reviewDone(empty) {
 const PRACTICE = { mode: null };
 function poolWeeks() { const a = activeWeeks(); return a.length ? a : ['lit-1', 'kit-1']; }
 function vPractice() {
-  const ai = aiOn();
   view.innerHTML = `<h1>Practice</h1><p class="serif" style="font-size:19px;max-width:40em;margin-top:10px">Practice does not move your review schedule. It trains the two things recall alone cannot: telling similar choices apart, and putting them to work on new material.</p>
   ${activeWeeks().length ? '' : '<p class="note">You have not opened a week yet, so practice draws on week 1.</p>'}
   <div class="modes" style="margin-top:16px">
     <button type="button" class="mode" data-mode="spot"><b>Tell them apart</b><span>Twelve quick calls, mixed across weeks: which point of view, which shape, which master, which kind of light.</span></button>
-    ${ai ? '<button type="button" class="mode" data-mode="fresh"><b>New examples from Claude</b><span>Fresh passages you have never seen, each built on one option of a choice. Name the option.</span></button>' : ''}
     <button type="button" class="mode" data-mode="rewrite"><b>Rewrite gym</b><span>Filtered, overstated, stock, announced: rewrite the course's weak sentences, then lines from your own page.</span></button>
     <button type="button" class="mode" data-mode="awake"><b>Awake sentences</b><span>Pick a Latin family and write sentences where the root's image wakes up inside the word.</span></button>
     <button type="button" class="mode" data-mode="rebuild"><b>Rebuild a passage</b><span>Franklin's method: read a sentence by a master, hide it, write it back, compare word by word.</span></button>
     <button type="button" class="mode" data-mode="roots"><b>Roots sprint</b><span>Prefixes, hidden prefixes, worn-down words and the forty verbs, fast.</span></button>
   </div><div id="pr" style="margin-top:22px"></div>`;
-  $$('.mode').forEach(b => b.onclick = () => { PRACTICE.mode = b.dataset.mode; ({ spot: runSpot, fresh: runFresh, rewrite: runRewrite, awake: runAwake, rebuild: runRebuild, roots: runRoots })[b.dataset.mode]($('#pr')); $('#pr').scrollIntoView({ behavior: 'smooth', block: 'start' }); });
+  $$('.mode').forEach(b => b.onclick = () => { PRACTICE.mode = b.dataset.mode; ({ spot: runSpot, rewrite: runRewrite, awake: runAwake, rebuild: runRebuild, roots: runRoots })[b.dataset.mode]($('#pr')); $('#pr').scrollIntoView({ behavior: 'smooth', block: 'start' }); });
 }
 function runSeries(host, items, title) {
   let i = 0, right = 0;
@@ -761,37 +736,6 @@ function runSeries(host, items, title) {
 }
 function runSpot(host) { const pool = poolWeeks().flatMap(w => D.weeks[w].cards.filter(c => c.t === 'pick')); runSeries(host, shuffle(pool).slice(0, 12), 'Tell them apart'); }
 function runRoots(host) { const pool = poolWeeks().flatMap(w => D.weeks[w].cards.filter(c => /prefix|hidden|verb/.test(c.tag || '') && c.t === 'type')); runSeries(host, shuffle(pool.length ? pool : D.weeks['kit-1'].cards.filter(c => c.tag === 'prefix')).slice(0, 12), 'Roots sprint'); }
-function optionTables() {
-  const out = [];
-  for (const wid of poolWeeks().filter(x => x.startsWith('lit')).concat(activeWeeks().length ? [] : ['lit-2', 'lit-3'])) {
-    const w = D.weeks[wid]; let sec = '';
-    for (const b of w.blocks) {
-      if (b.t === 'h2' || b.t === 'h3') sec = plain(b.x);
-      if (b.t === 'table' && b.cover && b.cover[0] === 0 && b.rows.length >= 4 && b.rows[0].length >= 2 && !/^(Model|Week|Axis|Master)$/.test(b.rows[0][0])) out.push({ wid, title: `${weekLabel(w)} · ${sec}`, head: b.rows[0], rows: b.rows.slice(1) });
-    }
-  }
-  return out;
-}
-function runFresh(host) {
-  if (!aiOn()) { host.innerHTML = '<p class="note">New examples need Claude, which this page cannot reach right now. Tell them apart uses the course\'s own examples instead.</p>'; return; }
-  const tabs = optionTables();
-  host.innerHTML = `<div class="panel"><label for="ft" class="small mute">Choose a set of options</label><select id="ft">${tabs.map((t, i) => `<option value="${i}">${esc(t.title)} (${t.rows.length})</option>`).join('')}</select><div class="row" style="margin-top:10px"><button type="button" class="btn primary" id="gen">Write six passages</button></div><div id="fo" class="aiout" hidden></div></div><div id="fq" style="margin-top:16px"></div>`;
-  $('#gen', host).onclick = async () => {
-    const t = tabs[+$('#ft', host).value]; const names = t.rows.map(r => plain(r[0]));
-    const desc = t.rows.map(r => `- ${plain(r[0])}: ${r.slice(1).map((c, i) => plain(t.head[i + 1]) + ' = ' + plain(c)).join('; ')}`).join('\n');
-    const out = $('#fo', host); out.hidden = false; out.textContent = 'Claude is writing six passages…'; $('#gen', host).disabled = true;
-    try {
-      const prompt = `You write practice items for a literary fiction course. The choice is "${t.title}". Its options, with what each does:\n${desc}\n\nWrite 6 new, original passages of literary prose, one to three sentences each, set in varied places (not a bedroom). Each passage must show exactly one option clearly. Spread the passages across different options. Never name the option or use its label words.\nReply with only a JSON array of 6 objects: [{"text": "...", "answer": "<one option name copied exactly from this list: ${names.join(' | ')}>", "why": "<one sentence pointing to the evidence in the passage>"}]`;
-      const arr = await askJSON(prompt, { modelTier: 'default' });
-      const good = (Array.isArray(arr) ? arr : []).filter(x => x && typeof x.text === 'string' && names.some(n => n.toLowerCase() === String(x.answer || '').toLowerCase()));
-      if (!good.length) throw { code: 'invalid_json' };
-      out.hidden = true;
-      const cards = good.map((x, k) => ({ id: 'fresh' + k, w: t.wid, t: 'pick', q: x.text, a: names.find(n => n.toLowerCase() === String(x.answer).toLowerCase()), opts: names, ask: 'Which option is this?', more: String(x.why || ''), sec: t.title.split(' · ').slice(1).join(' · ') }));
-      runSeries($('#fq', host), cards, 'New examples');
-    } catch (e) { out.textContent = aiError(e) || 'Stopped.'; }
-    finally { $('#gen', host).disabled = false; }
-  };
-}
 function splitSents(text) { return (String(text).replace(/\s+/g, ' ').match(/[^.!?…]+[.!?…]+["'”’)]*|[^.!?…]+$/g) || []).map(s => s.trim()).filter(s => countWords(s) > 0); }
 function sentencesOf(text) { return (String(text).replace(/\s+/g, ' ').match(/[^.!?…]+[.!?…]+["'”’)]*|[^.!?…]+$/g) || []).map(s => s.trim()).filter(s => countWords(s) >= 4); }
 function runRewrite(host) {
@@ -802,7 +746,7 @@ function runRewrite(host) {
   $('#rc', host).onclick = () => runSeries($('#rh', host), shuffle(pool.length ? pool : all).slice(0, 8), 'Rewrite gym');
   $('#ro', host).onclick = () => {
     const moves = all.reduce((m, c) => { if (!m.some(x => x.ask === c.ask)) m.push(c); return m; }, []);
-    const items = shuffle(own).slice(0, 6).map((s, k) => { const mv = pick(moves); return { id: 'own' + k, w: mv.w, t: 'rewrite', q: s, a: 'There is no course answer for your own sentence. Compare with the principle, or ask Claude.', ask: mv.ask, principle: mv.principle, sec: 'Your page' }; });
+    const items = shuffle(own).slice(0, 6).map((s, k) => { const mv = pick(moves); return { id: 'own' + k, w: mv.w, t: 'rewrite', q: s, a: 'There is no course answer for your own sentence. Compare yours with the principle.', ask: mv.ask, principle: mv.principle, sec: 'Your page' }; });
     runSeries($('#rh', host), items, 'Your page, rewritten');
   };
 }
@@ -814,10 +758,9 @@ function runAwake(host) {
   const drawList = () => { $('#al', host).innerHTML = doc.items.slice().reverse().slice(0, 30).map(x => `<li><div><b>${esc(x.word)}</b> <span class="small mute">${esc(x.root)}</span><p class="serif" style="font-size:18px;margin:2px 0 0">${esc(x.text)}</p></div></li>`).join('') || '<li class="small mute">None yet.</li>'; };
   const drawFam = () => {
     const f = list[+$('#af', host).value]; let word = null;
-    host.querySelector('#ab').innerHTML = `${f.awake ? `<p class="serif" style="font-size:19px;margin:0 0 6px">${md(f.awake)}</p><p class="small mute">The course's awake sentence. Now yours: pick a word.</p>` : ''}<div class="lenses" id="aw">${f.words.map((x, i) => `<button type="button" data-i="${i}">${esc(x.replace(/\s*\(.*$/, ''))}</button>`).join('')}</div><p class="small" id="ar"></p><textarea id="at" rows="3" placeholder="A sentence where the image inside the word is awake"></textarea><div class="row" style="margin-top:8px"><button type="button" class="btn primary" id="as" disabled>Save</button>${aiOn() ? '<button type="button" class="btn" id="ac" disabled>Ask Claude if it is awake</button>' : ''}</div><div class="aiout" id="ao" hidden></div>`;
-    $('#aw', host).onclick = e => { const b = e.target.closest('button'); if (!b) return; $$('#aw button', host).forEach(x => x.setAttribute('aria-pressed', x === b ? 'true' : 'false')); word = f.words[+b.dataset.i]; $('#ar', host).innerHTML = `Literally: <i>${esc((word.match(/\((.*)\)$/) || [, ''])[1])}</i>`; $('#as', host).disabled = false; const c = $('#ac', host); if (c) c.disabled = false; $('#at', host).focus(); };
+    host.querySelector('#ab').innerHTML = `${f.awake ? `<p class="serif" style="font-size:19px;margin:0 0 6px">${md(f.awake)}</p><p class="small mute">The course's awake sentence. Now yours: pick a word.</p>` : ''}<div class="lenses" id="aw">${f.words.map((x, i) => `<button type="button" data-i="${i}">${esc(x.replace(/\s*\(.*$/, ''))}</button>`).join('')}</div><p class="small" id="ar"></p><textarea id="at" rows="3" placeholder="A sentence where the image inside the word is awake"></textarea><div class="row" style="margin-top:8px"><button type="button" class="btn primary" id="as" disabled>Save</button></div>`;
+    $('#aw', host).onclick = e => { const b = e.target.closest('button'); if (!b) return; $$('#aw button', host).forEach(x => x.setAttribute('aria-pressed', x === b ? 'true' : 'false')); word = f.words[+b.dataset.i]; $('#ar', host).innerHTML = `Literally: <i>${esc((word.match(/\((.*)\)$/) || [, ''])[1])}</i>`; $('#as', host).disabled = false; $('#at', host).focus(); };
     $('#as', host).onclick = () => { const t = $('#at', host).value.trim(); if (!t || !word) return; doc.items.push({ word: word.replace(/\s*\(.*$/, ''), root: f.latin + ': ' + f.meaning, text: t, ts: Date.now() }); doc.text = (doc.text ? doc.text.replace(/\s+$/, '') + '\n' : '') + `${word.replace(/\s*\(.*$/, '')}: ${t}`; Store.touch('w-awake', 500); indexDoc('awake', doc.text); $('#at', host).value = ''; drawList(); };
-    const c = $('#ac', host); if (c) c.onclick = () => { const t = $('#at', host).value.trim(); if (!t || !word) return; askClaude(`A writer is practicing "awake" sentences: a sentence where a Latin-derived word's literal root image comes alive, so the word means its abstract sense and its physical picture at once. Example from the course: ${plain(f.awake)}\nThe word: ${word.replace(/\s*\(.*$/, '')}, from ${f.latin} (${f.meaning}); literal reading: ${(word.match(/\((.*)\)$/) || [, ''])[1]}.\nTheir sentence: ${t}\n\nIn two short sentences of plain text: is the root image awake, half awake, or asleep, and what one change would wake it fully?`, $('#ao', host), c, { modelTier: 'quick' }); };
   };
   $('#af', host).onchange = drawFam; drawFam(); drawList();
 }
@@ -942,8 +885,8 @@ function vStudio() {
     ${cur.id === 'page' && !doc.text ? '<p class="note">Paste the page you gave the course here. It stays private to you, and every drill starts from it.</p>' : ''}
     <textarea id="ed" aria-label="${esc(cur.title)}" placeholder="${cur.id === 'page' ? 'Paste your page' : 'Write here'}">${esc(doc.text || '')}</textarea>
     <div class="row" style="justify-content:space-between;margin-top:8px"><span class="small mute" id="wc"></span><span class="row">
-      ${TTS ? '<button type="button" class="btn small" id="say">Read it aloud</button>' : ''}
-      ${aiOn() && cur.id !== 'page' && cur.id !== 'awake' && cur.id !== 'commonplace' ? '<button type="button" class="btn small" id="fb">Ask Claude for feedback</button>' : aiOn() && cur.id === 'page' ? '<button type="button" class="btn small" id="fb">Ask Claude to read it</button>' : ''}
+      ${SPEECH ? '<button type="button" class="btn small" id="say">Read it aloud</button>' : ''}
+      ${cur.id !== 'awake' && cur.id !== 'commonplace' ? '<button type="button" class="btn small" id="fb">Copy a feedback request</button>' : ''}
       <button type="button" class="btn small" id="cp">Copy</button>
       ${cur.wid ? `<button type="button" class="btn small${idx[cur.id] && idx[cur.id].done ? '' : ' primary'}" id="dn">${idx[cur.id] && idx[cur.id].done ? 'Done ✓' : 'Mark done'}</button>` : ''}</span></div>
     <div class="aiout" id="ai" hidden></div>
@@ -967,19 +910,11 @@ function vStudio() {
   $$('[data-lens]').forEach(b => b.onclick = () => { STUDIO.lens = STUDIO.lens === b.dataset.lens ? null : b.dataset.lens; $$('[data-lens]').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.lens === STUDIO.lens))); if (!STUDIO.lens) $('#lstat').textContent = 'Each lens marks one thing the course teaches you to check. Choose one.'; drawLens(); });
   $('#cp').onclick = async () => { try { await navigator.clipboard.writeText(ed.value); $('#cp').textContent = 'Copied'; } catch (e) { ed.select(); $('#cp').textContent = 'Select and copy'; } };
   const dn = $('#dn'); if (dn) dn.onclick = () => { const I = Store.doc('w-index'); const d = (I.d || (I.d = {})); const was = d[cur.id] && d[cur.id].done; d[cur.id] = Object.assign({}, d[cur.id] || {}, { done: was ? 0 : Date.now(), n: countWords(ed.value) }); Store.touch('w-index', 300); vStudio(); };
-  const say = $('#say'); if (say) say.onclick = async () => {
-    if (!TTS) return;
-    if (TTS.active && TTS.active()) { TTS.stop().catch(() => {}); return; }
+  const say = $('#say'); if (say) say.onclick = () => {
+    if (speechSynthesis.speaking || speechSynthesis.pending) { stopSpeaking(); say.textContent = 'Read it aloud'; return; }
     const text = ed.value.trim(); if (!text) return;
-    const lines = []; for (const p of text.split(/\n+/)) { let rest = p.trim(); while (rest.length > 1800) { const cut = rest.lastIndexOf('. ', 1800); const at = cut > 200 ? cut + 1 : 1800; lines.push(rest.slice(0, at)); rest = rest.slice(at).trim(); } if (rest) lines.push(rest); }
     say.textContent = 'Stop reading';
-    try { await TTS.speak(lines.slice(0, 100).map(t => ({ text: t })), { voice: SET.voice, rate: SET.rate }); }
-    catch (e) {
-      const c = e && e.code;
-      if (c === 'not_granted' || c === 'unavailable') { TTS = null; say.remove(); }
-      else if (c === 'rate_limited') { const o = $('#ai'); o.hidden = false; o.textContent = 'Reading aloud is resting for a moment. Try again shortly.'; }
-    }
-    finally { if (document.body.contains(say)) say.textContent = 'Read it aloud'; }
+    speak(text, () => { if (document.body.contains(say)) say.textContent = 'Read it aloud'; });
   };
   const fb = $('#fb'); if (fb) fb.onclick = () => {
     const text = ed.value.trim(); if (!text) { const o = $('#ai'); o.hidden = false; o.textContent = 'Write something first.'; return; }
@@ -989,7 +924,7 @@ function vStudio() {
     const prompt = cur.id === 'page'
       ? `You are a demanding, kind teacher of literary fiction. A student has pasted the single page that a twenty-week course will rewrite every way. Read it closely.\n\nTHE PAGE:\n"""\n${text.slice(0, 12000)}\n"""\n\nReply in plain text, no markdown, under 220 words: first, the five materials (action, speech, thought, description, telling) as rough proportions; then the point of view, tense and distance; then the one most alive sentence, quoted, and why; then the one thing a reader most needs that the page lacks.`
       : `You are a demanding, kind teacher in a twenty-week literary fiction course, giving feedback on one exercise.\n\nTHIS WEEK: ${w ? weekLabel(w) + ': ' + w.title : ''}\nCOURSE NOTES:\n${notes}\n\nTHE EXERCISE: ${plain(cur.text)}${cur.items ? '\n' + cur.items.map(plain).join('\n') : ''}\n\n${page ? `THE STUDENT'S ORIGINAL PAGE (context only):\n${page}\n\n` : ''}THE STUDENT'S DRAFT:\n"""\n${text.slice(0, 14000)}\n"""\n\nReply in plain text, no markdown headings or bold, under 230 words, in four short paragraphs:\n1. Does it do the exercise? Name exactly what was asked (counts, lengths, constraints) and whether the draft does it.\n2. What works: one specific thing, with a short quote.\n3. The one fix that matters most, tied to this week's choice, quoting the sentence it concerns.\n4. Try this: that sentence rewritten to show the fix.`;
-    askClaude(prompt, $('#ai'), fb, { modelTier: 'default' });
+    copyRequest(prompt, fb, $('#ai'));
   };
 }
 
@@ -1048,8 +983,8 @@ function vMethod() {
   <h2>4. Mix the weeks</h2><p>Reviews interleave weeks, tables and card kinds. Mixing similar categories teaches the differences between them, which is what choosing a point of view or a light word demands (Kornell and Bjork, 2008; Brunmair and Richter, 2019). Tell them apart trains exactly that, and logs your confusions.</p>
   <h2>5. Guess before you read</h2><p>Each week opens with six questions you cannot yet answer. Trying first, and failing, improves learning of what you then read (Richland, Kornell and Kao, 2009). And the wrong answers you were surest of are the ones feedback corrects best (Butterfield and Metcalfe, 2001).</p>
   <h2>6. Wake the image</h2><p>The kit's method is elaboration: decode a word into its root picture, then write a sentence where the picture is awake. Linking a word to its parts and to an image gives it more routes back into memory (Dunlosky and others, 2013, review the evidence for elaboration).</p>
-  <h2>7. Practise the real task, with feedback</h2><p>Recall is not writing. Each week's drills go to the Studio, where lenses mark what the course teaches you to check: filter verbs, stock feelings, speech tags, sentence lengths, endings. Claude gives specific feedback on request. Deliberate practice is effortful work on a defined weakness with immediate feedback (Ericsson, Krampe and Tesch-Römer, 1993). Rebuild a passage is Franklin's own exercise from his Autobiography: read a model, hide it, write it back, compare.</p>
-  <h2>8. Transfer</h2><p>Practice the way you will use it (Morris, Bransford and Franks, 1977): fresh examples you have never seen, and rewrites of sentences from your own page. Same material, every way, is the course's own method; the trainer only shortens the loop.</p>
+  <h2>7. Practise the real task, with feedback</h2><p>Recall is not writing. Each week's drills go to the Studio, where lenses mark what the course teaches you to check: filter verbs, stock feelings, speech tags, sentence lengths, endings. Copy a feedback request gathers the exercise, the week's notes and your draft, ready to paste into Claude for specific feedback. Deliberate practice is effortful work on a defined weakness with immediate feedback (Ericsson, Krampe and Tesch-Römer, 1993). Rebuild a passage is Franklin's own exercise from his Autobiography: read a model, hide it, write it back, compare.</p>
+  <h2>8. Transfer</h2><p>Practice the way you will use it (Morris, Bransford and Franks, 1977): rewrites of sentences from your own page, and passages by masters rebuilt from memory. Same material, every way, is the course's own method; the trainer only shortens the loop.</p>
   <h2>A day</h2><ol><li>Review first, while answers are still a little hard to reach. That difficulty is desirable (Bjork, 1994).</li><li>Then the week's step: guess, read with the columns covered, add the cards.</li><li>Then write: the next drill, with one lens and, if you like, feedback.</li><li>Five kit words in whatever you write.</li></ol>
   <h2>Sources</h2><ul class="small"><li>Roediger, H. L., and Karpicke, J. D. (2006). Test-enhanced learning. Psychological Science 17(3).</li><li>Slamecka, N. J., and Graf, P. (1978). The generation effect. Journal of Experimental Psychology: Human Learning and Memory 4(6).</li><li>Cepeda, N. J., Pashler, H., Vul, E., Wixted, J. T., and Rohrer, D. (2006). Distributed practice in verbal recall tasks. Psychological Bulletin 132(3).</li><li>Rawson, K. A., and Dunlosky, J. (2011). Optimizing schedules of retrieval practice for durable and efficient learning. Journal of Experimental Psychology: General 140(3).</li><li>Kornell, N., and Bjork, R. A. (2008). Learning concepts and categories: is spacing the "enemy of induction"? Psychological Science 19(6).</li><li>Brunmair, M., and Richter, T. (2019). Similarity matters: a meta-analysis of interleaved learning and its moderators. Psychological Bulletin 145(11).</li><li>Richland, L. E., Kornell, N., and Kao, L. S. (2009). The pretesting effect. Journal of Experimental Psychology: Applied 15(3).</li><li>Butterfield, B., and Metcalfe, J. (2001). Errors committed with high confidence are hypercorrected. Journal of Experimental Psychology: Learning, Memory, and Cognition 27(6).</li><li>Dunlosky, J., Rawson, K. A., Marsh, E. J., Nathan, M. J., and Willingham, D. T. (2013). Improving students' learning with effective learning techniques. Psychological Science in the Public Interest 14(1).</li><li>Ericsson, K. A., Krampe, R. T., and Tesch-Römer, C. (1993). The role of deliberate practice in the acquisition of expert performance. Psychological Review 100(3).</li><li>Morris, C. D., Bransford, J. D., and Franks, J. J. (1977). Levels of processing versus transfer appropriate processing. Journal of Verbal Learning and Verbal Behavior 16(5).</li><li>Bjork, R. A. (1994). Memory and metamemory considerations in the training of human beings. In Metcalfe and Shimamura (eds.), Metacognition.</li><li>FSRS-6: the open-spaced-repetition project's fsrs-rs, default parameters. <a href="https://github.com/open-spaced-repetition/fsrs-rs">github.com/open-spaced-repetition/fsrs-rs</a></li></ul></article>`;
 }
@@ -1058,7 +993,7 @@ function vMethod() {
 function vSetup() {
   const opt = (v, cur, label) => `<option value="${v}"${String(v) === String(cur) ? ' selected' : ''}>${label}</option>`;
   view.innerHTML = `<h1>Setup and backup</h1>
-  <p class="note${Store.note ? ' warn' : ''}">${Store.mode === 'db' ? 'Your progress and writing are saved privately to your Claude account: nobody else who opens this page can read them, the page owner included.' : 'Your progress and writing are saved in this browser only.'} ${esc(Store.note || '')}</p>
+  <p class="note${Store.note ? ' warn' : ''}">Your progress and writing stay in this browser, on this device. Download a backup to keep a copy or to move them to another device. ${esc(Store.note || '')}</p>
   <div class="grid2"><section class="panel"><h3 style="margin-top:0">Reviews</h3>
     <p><label for="s-ret">Target recall</label><select id="s-ret">${[0.8, 0.85, 0.88, 0.9, 0.92, 0.95].map(v => opt(v, SET.retention, Math.round(v * 100) + '%' + (v === 0.9 ? ' (recommended)' : v > 0.92 ? ' (many more reviews)' : ''))).join('')}</select></p>
     <p><label for="s-new">New cards a day</label><input type="number" id="s-new" min="0" max="200" value="${SET.newPerDay}"><span class="small mute">At 25 a day the whole course enters your reviews in about sixteen weeks, which keeps pace with a week a week. Daily reviews then settle at a few times the number of new cards.</span></p>
@@ -1066,20 +1001,16 @@ function vSetup() {
     <p><label for="s-tr">Tracks</label><select id="s-tr">${opt('both', SET.tracks, 'Both books')}${opt('lit', SET.tracks, 'Fiction course only')}${opt('kit', SET.tracks, 'Vocabulary kit only')}</select></p>
     <p><label for="s-ds">A new day starts at</label><select id="s-ds">${[0, 2, 3, 4, 5, 6].map(h => opt(h, SET.dayStart, h + ':00')).join('')}</select></p>
     <p><label for="s-ty">Answers</label><select id="s-ty">${opt('1', SET.typing ? '1' : '0', 'Type them (stronger)')}${opt('0', SET.typing ? '1' : '0', 'Think them, then reveal')}</select></p></section>
-  <section class="panel"><h3 style="margin-top:0">Voice and Claude</h3>
-    <p><label for="s-vo">Reading voice</label><select id="s-vo">${['buttery', 'airy', 'glassy', 'rounded'].map(v => opt(v, SET.voice, v)).join('')}</select></p>
+  <section class="panel">${SPEECH ? `<h3 style="margin-top:0">Reading aloud</h3>
+    <p><label for="s-vo">Reading voice</label><select id="s-vo">${opt('', SET.voice, 'This device’s own voice')}${englishVoices().map(v => `<option value="${esc(v.name)}"${v.name === SET.voice ? ' selected' : ''}>${esc(v.name)} (${esc(v.lang)})</option>`).join('')}</select></p>
     <p><label for="s-ra">Reading pace</label><select id="s-ra">${[0.8, 0.9, 1, 1.1, 1.25].map(v => opt(v, SET.rate, v + '×')).join('')}</select></p>
-    <p><label class="switch" style="color:var(--ink)"><input type="checkbox" id="s-ai"${SET.ai ? ' checked' : ''}> Offer Claude's feedback and fresh examples (uses your own Claude usage; your text is sent only when you press a Claude button)</label></p>
-    <h3>Backup</h3><div class="row"><button type="button" class="btn" id="bk">Download a backup</button><button type="button" class="btn" id="wr">Download my writing</button></div>
+    <h3>Backup</h3>` : '<h3 style="margin-top:0">Backup</h3>'}<div class="row"><button type="button" class="btn" id="bk">Download a backup</button><button type="button" class="btn" id="wr">Download my writing</button></div>
     <p class="small mute" style="margin-top:8px">Restore replaces your progress with the file's.</p><input type="file" id="rs" accept=".json,application/json" aria-label="Restore from a backup file"><div id="rsn"></div>
     <h3>Start over</h3><button type="button" class="btn" id="rz">Erase all progress and writing</button><div id="rzn"></div></section></div>`;
   const bind = (id, k, f) => { $(id).onchange = e => saveSetting(k, f(e.target)); };
   bind('#s-ret', 'retention', e => +e.value); bind('#s-new', 'newPerDay', e => Math.max(0, Math.min(200, Math.round(+e.value || 0)))); bind('#s-max', 'maxReviews', e => Math.max(20, Math.min(2000, Math.round(+e.value || 250))));
-  bind('#s-tr', 'tracks', e => e.value); bind('#s-ds', 'dayStart', e => +e.value); bind('#s-ty', 'typing', e => e.value === '1'); bind('#s-vo', 'voice', e => e.value); bind('#s-ra', 'rate', e => +e.value); bind('#s-ai', 'ai', e => e.checked);
-  const save = async (filename, data, btn) => {
-    if (DL) { try { await DL.save({ filename, data }); btn.textContent = 'Saved'; return; } catch (e) { if (e && e.code === 'declined') return; } }
-    try { await navigator.clipboard.writeText(data); btn.textContent = 'Copied to clipboard instead'; } catch (e) { btn.textContent = 'Could not save here'; }
-  };
+  bind('#s-tr', 'tracks', e => e.value); bind('#s-ds', 'dayStart', e => +e.value); bind('#s-ty', 'typing', e => e.value === '1'); if (SPEECH) { bind('#s-vo', 'voice', e => e.value); bind('#s-ra', 'rate', e => +e.value); }
+  const save = saveFile;
   $('#bk').onclick = e => save(`fiction-trainer-backup-${dayKey(dayNum())}.json`, JSON.stringify({ app: 'fiction-course-trainer', v: 1, saved: new Date().toString(), docs: Store.docs }), e.currentTarget);
   $('#wr').onclick = e => { const parts = []; for (const d of allDocs()) { const t = docText(d.id); if (t.trim()) parts.push(`# ${d.title}${d.group && d.group !== 'Start here' ? ' (' + d.group + ')' : ''}\n\n${t.trim()}\n`); } save(`my-writing-${dayKey(dayNum())}.md`, parts.join('\n') || '# Nothing written yet\n', e.currentTarget); };
   $('#rs').onchange = async e => {
@@ -1100,14 +1031,11 @@ async function boot() {
   } catch (e) {
     view.innerHTML = `<div class="loading"><div><p class="serif" style="font-size:22px">The course could not load.</p><p class="small">Reload the page to try again.</p></div></div>`; return;
   }
-  setSave(Store.mode === 'db' ? 'Saving to your account' : 'Saving in this browser');
+  setSave(Store.note ? 'Not saving' : 'Saves on this device');
   window.addEventListener('hashchange', route);
   route();
-  Promise.all([use('sample'), use('tts'), use('downloads')]).then(([s, t, d]) => {
-    AI = s || null; TTS = t || null; DL = d || null;
-    if (TTS && TTS.onState) { try { TTS.onState(({ state }) => { const b = $('#say'); if (b) b.textContent = state === 'idle' ? 'Read it aloud' : 'Stop reading'; }); } catch (e) { /* ignore */ } }
-    if ((AI || TTS) && /^(practice|studio|setup)$/.test(ROUTE)) route();
-  });
+  if (SPEECH && speechSynthesis.addEventListener) speechSynthesis.addEventListener('voiceschanged', () => { if (ROUTE === 'setup') vSetup(); });
 }
 boot();
+if ('serviceWorker' in navigator) window.addEventListener('load', () => { navigator.serviceWorker.register('./sw.js').catch(() => {}); });
 }
